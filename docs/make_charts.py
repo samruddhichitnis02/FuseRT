@@ -202,8 +202,8 @@ ROLE = ["QKV projection", "Q × Kᵀ", "Softmax", "Scores × V", "Transpose", "O
 KERNELS_PER_PASS = 148  # 2 embedding kernels + 12 layers x 12 kernels + pooler GEMM + tanh
 
 
-def nsys_breakdown(path):
-    """Per-inference kernel time by BERT operation (µs).
+def nsys_sequence(path):
+    """The 148 kernels of one batch-1 inference as (BERT operation, µs), in launch order.
 
     Each trace holds two batch-1 passes of 148 kernels in a fixed order; for each
     kernel position the faster of the two passes is used, which drops a single
@@ -214,7 +214,7 @@ def nsys_breakdown(path):
         "SELECT k.end - k.start, s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k "
         "JOIN StringIds s ON k.shortName = s.id ORDER BY k.start").fetchall()
     assert len(rows) == 2 * KERNELS_PER_PASS, len(rows)
-    acc = collections.Counter()
+    seq = []
     for i in range(KERNELS_PER_PASS):
         (d1, name), (d2, _) = rows[i], rows[i + KERNELS_PER_PASS]
         if 2 <= i < 146:
@@ -222,7 +222,15 @@ def nsys_breakdown(path):
             assert ("gemm" in name) == role.endswith(("projection", "Kᵀ", "× V", "GEMMs")), (i, name)
         else:
             role = "Embedding + pooler"
-        acc[role] += min(d1, d2) / 1000
+        seq.append((role, min(d1, d2) / 1000))
+    return seq
+
+
+def nsys_breakdown(path):
+    """Per-inference kernel time by BERT operation (µs)."""
+    acc = collections.Counter()
+    for role, us in nsys_sequence(path):
+        acc[role] += us
     return acc
 
 
@@ -267,6 +275,159 @@ def chart_nsight():
           f"{sum(opt[k] for k in attention_core):.1f} µs ({100*sum(opt[k] for k in attention_core)/t_opt:.1f}%)")
 
 
+# ---------------------------------------------------------------- 6. hero stat tiles
+def chart_hero():
+    t_gpu = sum(nsys_breakdown(ROOT / "RTX5090" / "results" / "nsys_original_b1.sqlite").values())
+    tiles = [
+        ("−51%", "ONNX graph nodes", "1,231 → 599 after four fusion passes"),
+        ("2.03×", "ONNX Runtime speedup", "RTX 5090, batch 1, ORT optimizer off"),
+        ("2.2e-5", "max output error", "4 input configurations, all PASS"),
+        (f"{t_gpu/1000:.2f} ms", "GPU time per inference", "RTX 5090 TensorRT · Nsight Systems"),
+    ]
+    fig = plt.figure(figsize=(12, 2.7))
+    fig.text(0.012, 0.96, "FuseRT", fontsize=22, fontweight="bold", va="top", color=TEXT)
+    fig.text(0.125, 0.935, "graph rewriting and GPU profiling for BERT-base inference  ·  FP32 · sequence length 128",
+             fontsize=11, va="top", color=TEXT2)
+    w, gap, x0 = 0.235, 0.012, 0.012
+    for i, (big, label, note) in enumerate(tiles):
+        x = x0 + i * (w + gap)
+        fig.patches.append(matplotlib.patches.FancyBboxPatch(
+            (x, 0.06), w, 0.62, boxstyle="square,pad=0", transform=fig.transFigure,
+            facecolor="#f5f7fa", edgecolor="none"))
+        fig.patches.append(matplotlib.patches.Rectangle(
+            (x, 0.06), 0.006, 0.62, transform=fig.transFigure, facecolor=BLUE, edgecolor="none"))
+        fig.text(x + 0.02, 0.52, big, fontsize=24, fontweight="bold", color=TEXT, va="center")
+        fig.text(x + 0.02, 0.30, label, fontsize=11.5, fontweight="bold", color=TEXT, va="center")
+        fig.text(x + 0.02, 0.16, note, fontsize=9, color=TEXT2, va="center")
+    save(fig, "hero")
+
+
+# ---------------------------------------------------------------- 7. fusion diagram
+def chart_fusion_patterns():
+    rows = [
+        ("LayerNorm  ×25", ["ReduceMean", "Sub", "Pow", "ReduceMean", "Add", "Sqrt", "Div", "Mul", "Add"],
+         ["LayerNormalization"], "−200 nodes"),
+        ("GELU  ×12", ["Div", "Erf", "Add", "Mul", "Mul"], ["Gelu"], "−48 nodes"),
+        ("Q/K/V projection  ×12", ["MatMul Q", "Add", "MatMul K", "Add", "MatMul V", "Add"],
+         ["MatMul QKV", "Add", "Split"], "−36 nodes"),
+    ]
+    fig, ax = plt.subplots(figsize=(12, 3.9))
+    ax.set_xlim(0, 12)
+    ax.set_ylim(-0.4, len(rows) * 1.25)
+    ax.axis("off")
+    bw, bh, step = 0.74, 0.46, 0.8
+
+    def box(x, y, text, color, txtcolor):
+        ax.add_patch(matplotlib.patches.FancyBboxPatch(
+            (x, y - bh / 2), bw, bh, boxstyle="round,pad=0,rounding_size=0.08",
+            facecolor=color, edgecolor="none"))
+        ax.text(x + bw / 2, y, text, ha="center", va="center", fontsize=7.6, color=txtcolor)
+
+    for r, (name, before, after, saved) in enumerate(rows):
+        y = (len(rows) - 1 - r) * 1.25 + 0.25
+        ax.text(0, y + 0.42, name, fontsize=10.5, fontweight="bold", color=TEXT, va="bottom")
+        for i, op in enumerate(before):
+            box(i * step, y, op, "#e9ecf0", TEXT)
+        ax.annotate("", (8.05, y), (7.4, y), arrowprops=dict(arrowstyle="-|>", color=TEXT2, lw=1.6))
+        aw = 1.9 if len(after) == 1 else 1.15
+        for i, op in enumerate(after):
+            x = 8.25 + i * (aw + 0.08)
+            ax.add_patch(matplotlib.patches.FancyBboxPatch(
+                (x, y - bh / 2), aw, bh, boxstyle="round,pad=0,rounding_size=0.08",
+                facecolor=BLUE, edgecolor="none"))
+            ax.text(x + aw / 2, y, op, ha="center", va="center", fontsize=8.5, color="white",
+                    fontweight="bold")
+        ax.text(12, y + 0.42, saved, ha="right", fontsize=10, color=TEXT2, va="bottom")
+    title(fig, "What the fusion passes do",
+          "Each primitive ONNX chain on the left is replaced by the high-level node(s) on the right, in every encoder layer.")
+    fig.subplots_adjust(top=0.80, left=0.01, right=0.99, bottom=0.02)
+    save(fig, "fusion_patterns")
+
+
+# ---------------------------------------------------------------- 8. kernel timeline
+GROUP = {
+    "QKV projection": ("Weight GEMMs", BLUE), "Output projection": ("Weight GEMMs", BLUE),
+    "Feed-forward GEMMs": ("Weight GEMMs", BLUE),
+    "Q × Kᵀ": ("Core attention", ORANGE), "Softmax": ("Core attention", ORANGE),
+    "Scores × V": ("Core attention", ORANGE),
+    "LayerNorm + residual": ("LayerNorm, GELU, transpose, embedding", AQUA),
+    "GELU": ("LayerNorm, GELU, transpose, embedding", AQUA),
+    "Transpose": ("LayerNorm, GELU, transpose, embedding", AQUA),
+    "Embedding + pooler": ("LayerNorm, GELU, transpose, embedding", AQUA),
+}
+SHORT = {"QKV projection": "QKV", "Q × Kᵀ": "QKᵀ", "Softmax": "", "Scores × V": "S·V",
+         "Transpose": "", "Output projection": "out proj", "LayerNorm + residual": "",
+         "Feed-forward GEMMs": "FFN", "GELU": ""}
+
+
+def chart_kernel_timeline():
+    seq = nsys_sequence(ROOT / "RTX5090" / "results" / "nsys_original_b1.sqlite")
+    fig, (a1, a2) = plt.subplots(2, 1, figsize=(12, 3.9), gridspec_kw={"height_ratios": [1, 1.25]})
+
+    x = 0
+    for role, us in seq:
+        a1.barh(0, us, left=x, height=0.7, color=GROUP[role][1], edgecolor="white", linewidth=0.4)
+        x += us
+    total = x
+    a1.set_xlim(0, total)
+    a1.set_yticks([])
+    a1.set_xlabel("µs since first kernel (kernels drawn back to back)", fontsize=9.5)
+    a1.set_title(f"One inference: 148 kernels, {total/1000:.2f} ms of GPU time", fontsize=11, pad=6)
+    for s in ("top", "right", "left"):
+        a1.spines[s].set_visible(False)
+
+    layer = seq[2 + 12 * 5: 2 + 12 * 6]  # encoder layer 5, a typical layer
+    x = 0
+    for role, us in layer:
+        a2.barh(0, us, left=x, height=0.7, color=GROUP[role][1], edgecolor="white", linewidth=1.5)
+        if SHORT[role] and us > 3:
+            a2.text(x + us / 2, 0, SHORT[role], ha="center", va="center", color="white",
+                    fontsize=9, fontweight="bold")
+        x += us
+    a2.set_xlim(0, x)
+    a2.set_yticks([])
+    a2.set_xlabel("µs within the layer", fontsize=9.5)
+    a2.set_title(f"Zoom: encoder layer 5, 12 kernels, {x:.0f} µs. Softmax, transpose, LayerNorm and GELU are the thin slivers",
+                 fontsize=11, pad=6)
+    for s in ("top", "right", "left"):
+        a2.spines[s].set_visible(False)
+
+    handles = [matplotlib.patches.Patch(color=c, label=l) for l, c in dict(GROUP.values()).items()]
+    fig.legend(handles=handles, loc="lower center", ncol=3, bbox_to_anchor=(0.5, -0.04))
+    title(fig, "RTX 5090 kernel timeline: matrix multiplies fill the GPU",
+          "Nsight Systems, TensorRT engine from the original ONNX, batch 1. Gaps between kernels removed.")
+    fig.subplots_adjust(top=0.76, hspace=1.0, bottom=0.2, left=0.02, right=0.98)
+    save(fig, "rtx5090_kernel_timeline")
+
+
+# ---------------------------------------------------------------- 9. profiler vs Nsight
+def chart_profiler_vs_nsight():
+    nsys = nsys_breakdown(ROOT / "RTX5090" / "results" / "nsys_original_b1.sqlite")
+    # RTX5090/results/10_attention_breakdown_b1.txt (ms -> µs)
+    prof = {"QKV projection": 410, "Output projection": 412, "Q × Kᵀ": 404, "Scores × V": 242, "Softmax": 159}
+    cats = list(prof)
+    fig, ax = plt.subplots(figsize=(10, 4.2))
+    w = 0.38
+    for j, (label, data, color) in enumerate([("TensorRT layer profiler", prof, MUTED),
+                                               ("Nsight Systems kernel time", nsys, ORANGE)]):
+        xs = [i + (j - 0.5) * w for i in range(len(cats))]
+        vals = [data[c] for c in cats]
+        ax.bar(xs, vals, width=w, color=color, label=label, **BAR)
+        for xx, v in zip(xs, vals):
+            ax.text(xx, v + 6, f"{v:.0f}", ha="center", va="bottom", fontsize=9.5, color=TEXT)
+    for i, c in enumerate(cats):
+        ax.text(i, -62, f"{prof[c] / nsys[c]:.1f}× over", ha="center", fontsize=9, color=TEXT2)
+    ax.set_xticks(range(len(cats)), cats)
+    ax.set_ylim(0, 470)
+    ax.set_ylabel("µs per inference, 12 layers")
+    ax.legend(loc="upper right")
+    style(ax)
+    title(fig, "The layer profiler overstates small layers the most",
+          "RTX 5090, original-graph engine, batch 1. Softmax is 8× too large in the profiler; the large weight GEMMs 1.6–1.7×.")
+    fig.subplots_adjust(top=0.80, bottom=0.17)
+    save(fig, "profiler_vs_nsight")
+
+
 if __name__ == "__main__":
     import sys
     sys.stdout.reconfigure(encoding="utf-8")
@@ -275,3 +436,7 @@ if __name__ == "__main__":
     chart_latency_5090()
     chart_layer_profile()
     chart_nsight()
+    chart_hero()
+    chart_fusion_patterns()
+    chart_kernel_timeline()
+    chart_profiler_vs_nsight()
