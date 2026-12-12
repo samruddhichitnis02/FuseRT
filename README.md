@@ -206,23 +206,6 @@ Method notes. The trace contains two batch-1 passes per engine. For each kernel 
 
 An earlier candidate, a fused residual + LayerNorm plugin, is specified in [`docs/plugin_interface.md`](docs/plugin_interface.md) and [`plugins/fused_residual_layernorm.h`](plugins/fused_residual_layernorm.h), with a matcher that finds 24 sites. It was deprioritized after profiling: LayerNorm + residual is 63 µs, 5% of kernel time on the RTX 5090.
 
-## Status and next steps
-
-Done:
-
-- [x] ONNX export, four fusion passes, numerical verification
-- [x] ONNX Runtime and TensorRT benchmarks on the RTX 3060 Laptop and RTX 5090
-- [x] Per-layer TensorRT profile and attention breakdown
-- [x] Attention pattern matcher (12/12 blocks) and PyTorch reference
-- [x] Nsight Systems kernel trace on the RTX 5090, attributed to BERT operations
-
-Next, in order of expected payoff:
-
-1. Re-trace with `nsys --cuda-graph-trace=node` over more iterations, and add CUDA Graphs to `bench_trt.py` so the benchmark measures GPU time instead of launch overhead.
-2. Profile the output-projection and feed-forward GEMMs in Nsight Compute: achieved Tensor Core utilization, memory throughput, and the tactic TensorRT selected.
-3. Measure FP16, the precision these GEMMs would normally run at in production, as the baseline any custom kernel must beat.
-4. Build the fused attention plugin only if attention's share grows at larger batch or sequence lengths, and verify it against the reference.
-
 ## Repository layout
 
 The repository root holds the RTX 3060 Laptop run. [`RTX5090/`](RTX5090/) holds the RTX 5090 run of the same code (the Python sources are identical) with its own results and Nsight traces.
